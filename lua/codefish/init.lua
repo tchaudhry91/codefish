@@ -15,10 +15,11 @@ local defaults = {
   -- Extra args passed to pi. The plugin always appends --mode rpc, -e <pair.ts>,
   -- --pair, and --session-dir.
   pi_args = {},
-  width = 45,
+  -- The panel is a bottom drawer (toggleterm-style): full width, `height` lines.
+  width = 45, -- legacy/fallback width for custom `open` functions
   height = 12,
   -- Window placement for the panel: a function (buf, cfg) that opens a window,
-  -- or nil / "auto" for a plain vsplit of `width` columns.
+  -- or nil for the default bottom drawer of `height` lines.
   open = nil,
   -- Keymaps are NOT installed by default; set `keys = true` to opt in, or map
   -- the user commands yourself.
@@ -142,6 +143,7 @@ local function apply_window_opts(win)
   vim.wo[win].list = false
   vim.wo[win].foldcolumn = '0'
   vim.wo[win].cursorline = false
+  vim.wo[win].winfixheight = true
 end
 
 -- ---------------------------------------------------------------------------
@@ -235,11 +237,14 @@ local function pick_target_win(hint)
   return nil
 end
 
---- Default placement: a plain vertical split on the left, like nvim-tree.
+--- Default placement: a bottom drawer, full width x `height` lines,
+--- toggleterm-style. `winfixheight` keeps it from bouncing as content streams.
 local function default_open(buf)
-  vim.cmd('topleft ' .. math.floor(M.config.width) .. 'vsplit')
+  vim.cmd 'botright split'
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
+  vim.api.nvim_win_set_height(win, math.max(1, math.floor(M.config.height)))
+  vim.wo[win].winfixheight = true
   return win
 end
 
@@ -1000,7 +1005,7 @@ function M.setup(user)
   vim.api.nvim_create_user_command('PairStop', stop_pair, { desc = 'Stop the codefish pair' })
 
   if M.config.keys then
-    vim.keymap.set('n', M.config.keymaps.toggle, panel_toggle, { desc = 'Toggle codefish panel' })
+    vim.keymap.set({ 'n', 't', 'x', 'v' }, M.config.keymaps.toggle, panel_toggle, { desc = 'Toggle codefish panel' })
     vim.keymap.set('n', M.config.keymaps.ask, function()
       composer()
     end, { desc = 'Ask codefish' })
