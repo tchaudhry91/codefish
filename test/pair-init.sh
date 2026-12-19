@@ -58,13 +58,13 @@ trap 'kill $FAKE_PID 2>/dev/null || true; rm -f "$SOCK"; rm -rf "$DIR"' EXIT
 sleep 0.3
 
 {
-  sleep 1
+  sleep 2
   printf '{"id":"1","type":"prompt","message":"/pair-init %s"}\n' "$PLANNER"
-  sleep 4
-  printf '{"id":"2","type":"prompt","message":"say hello"}\n'
   sleep 12
+  printf '{"id":"2","type":"prompt","message":"say hello"}\n'
+  sleep 25
   printf '{"id":"3","type":"prompt","message":"/pair-refresh"}\n'
-  sleep 20
+  sleep 30
   printf '{"id":"4","type":"get_messages"}\n'
   sleep 2
 } | CODE_EDITOR_SOCKET="$SOCK" pi --mode rpc -e "$ROOT/pi/pair.ts" --pair --session-dir "$DIR" \

@@ -40,6 +40,9 @@ local defaults = {
 
 M.config = vim.deepcopy(defaults)
 
+-- Namespace for the panel's syntax highlights.
+local ns = vim.api.nvim_create_namespace 'codefish'
+
 ---@class codefish.State
 local state = {
   buf = nil,
@@ -48,16 +51,14 @@ local state = {
   rpc_id = 0,
   pending = {},
   buf_line = nil,
-  -- streaming assistant text: contentIndex -> string
+  -- streaming assistant text
   streaming = {},
+  stream_start = nil,
   -- editor socket
   sock = nil,
   clients = {},
-  next_client_id = 0,
   -- planner session chosen for this repo
   planner = nil,
-  -- rendered message log for the panel
-  lines = {},
 }
 
 -- ---------------------------------------------------------------------------
@@ -115,6 +116,33 @@ local function notify(msg, level)
 end
 
 -- ---------------------------------------------------------------------------
+-- highlights and window styling
+-- ---------------------------------------------------------------------------
+
+local function setup_highlights()
+  vim.api.nvim_set_hl(0, 'CodefishUser', { link = 'Title', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishSystem', { link = 'Comment', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishPulse', { link = 'Special', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishHandoff', { link = 'Constant', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishHandoffHeader', { link = 'Title', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishError', { link = 'ErrorMsg', default = true })
+end
+
+local function apply_window_opts(win)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].signcolumn = 'no'
+  vim.wo[win].list = false
+  vim.wo[win].foldcolumn = '0'
+  vim.wo[win].cursorline = false
+end
+
+-- ---------------------------------------------------------------------------
 -- panel buffer
 -- ---------------------------------------------------------------------------
 
@@ -127,9 +155,11 @@ local function ensure_buf()
   vim.bo[buf].buftype = 'nofile'
   vim.bo[buf].bufhidden = 'hide'
   vim.bo[buf].swapfile = false
-  vim.bo[buf].modifiable = true
   vim.bo[buf].filetype = 'codefish'
   vim.bo[buf].buflisted = false
+  -- Read-only: nothing here is user-editable. Mutations go through append()
+  -- and replace_stream(), which flip modifiable on only around their writes.
+  vim.bo[buf].modifiable = false
   state.buf = buf
   return buf
 end
@@ -143,24 +173,47 @@ local function default_open(buf)
   vim.cmd('topleft ' .. math.floor(M.config.width) .. 'vsplit')
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].wrap = true
-  vim.wo[win].signcolumn = 'no'
-  vim.wo[win].list = false
   return win
 end
 
-local function show_panel()
+--- True when the panel cursor is parked at the bottom (follow-tail).
+local function at_bottom()
+  if not is_visible() then
+    return true
+  end
+  local last = vim.api.nvim_buf_line_count(state.buf)
+  local cur = vim.api.nvim_win_get_cursor(state.win)[1]
+  return cur >= last - 1
+end
+
+local function scroll_to_end(force)
+  if is_visible() and (force or at_bottom()) then
+    vim.api.nvim_win_set_cursor(state.win, { vim.api.nvim_buf_line_count(state.buf), 0 })
+  end
+end
+
+local function show_panel(focus)
   local buf = ensure_buf()
   if not is_visible() then
+    local cur = vim.api.nvim_get_current_win()
     local open = M.config.open
+    local win
     if type(open) == 'function' then
-      state.win = open(buf, M.config)
-    else
-      state.win = default_open(buf)
+      win = open(buf, M.config)
     end
-  elseif state.win then
+    if not (win and vim.api.nvim_win_is_valid(win)) then
+      win = default_open(buf)
+    end
+    if vim.api.nvim_win_get_buf(win) ~= buf then
+      vim.api.nvim_win_set_buf(win, buf)
+    end
+    state.win = win
+    apply_window_opts(win)
+    scroll_to_end(true)
+    if not focus and vim.api.nvim_win_is_valid(cur) and cur ~= win then
+      vim.api.nvim_set_current_win(cur)
+    end
+  elseif focus and state.win then
     vim.api.nvim_set_current_win(state.win)
   end
 end
@@ -176,7 +229,7 @@ local function panel_toggle()
   if is_visible() then
     close_panel()
   else
-    show_panel()
+    show_panel(true)
   end
 end
 
@@ -184,28 +237,33 @@ end
 -- panel rendering
 -- ---------------------------------------------------------------------------
 
-local function append(text)
+local function append(text, hl)
   local buf = ensure_buf()
-  local lines = {}
-  for _, l in ipairs(vim.split(tostring(text or ''), '\n', { plain = true })) do
-    lines[#lines + 1] = l
-  end
+  local lines = vim.split(tostring(text or ''), '\n', { plain = true })
   if #lines == 0 then
     lines = { '' }
   end
-  vim.bo[buf].modifiable = true
+  local follow = at_bottom()
+  local count = vim.api.nvim_buf_line_count(buf)
   -- A fresh buffer starts with one empty line; drop it so the first append is line 1.
-  if vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == '' then
+  local fresh = count == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ''
+  vim.bo[buf].modifiable = true
+  if fresh then
     vim.api.nvim_buf_set_lines(buf, 0, 1, false, lines)
   else
     vim.api.nvim_buf_set_lines(buf, -1, -1, false, lines)
   end
+  if hl then
+    local first = fresh and 0 or count
+    for i = 1, #lines do
+      if lines[i] ~= '' then
+        vim.api.nvim_buf_add_highlight(buf, ns, hl, first + i - 1, 0, -1)
+      end
+    end
+  end
   vim.bo[buf].modifiable = false
-end
-
-local function scroll_to_end()
-  if is_visible() then
-    vim.api.nvim_win_set_cursor(state.win, { vim.api.nvim_buf_line_count(state.buf), 0 })
+  if follow then
+    scroll_to_end(true)
   end
 end
 
@@ -215,6 +273,7 @@ local function replace_stream(text)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
+  local follow = at_bottom()
   local start = state.stream_start
   local count = vim.api.nvim_buf_line_count(buf)
   local lines = vim.split(tostring(text or ''), '\n', { plain = true })
@@ -228,13 +287,16 @@ local function replace_stream(text)
     vim.api.nvim_buf_set_lines(buf, count, count, false, lines)
   end
   vim.bo[buf].modifiable = false
-  scroll_to_end()
+  if follow then
+    scroll_to_end(true)
+  end
 end
 
 local function begin_stream()
   local buf = ensure_buf()
-  -- block starts on the line after what is already there
-  state.stream_start = vim.api.nvim_buf_line_count(buf) + 1
+  local count = vim.api.nvim_buf_line_count(buf)
+  local fresh = count == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ''
+  state.stream_start = fresh and 1 or count + 1
   state.streaming = {}
 end
 
@@ -253,13 +315,20 @@ local function editor_state()
   local rel = name ~= '' and vim.fn.fnamemodify(name, ':.') or nil
   local cursor = vim.api.nvim_win_get_cursor(0)
   local diags = vim.diagnostic.get(buf)
+  local mode = vim.fn.mode()
+  local selection = nil
+  if mode:match '[vV\22]' then
+    local a = vim.fn.getpos "'<"
+    local b = vim.fn.getpos "'>"
+    selection = tostring(a[2]) .. '-' .. tostring(b[2])
+  end
   return {
     file = rel,
     line = cursor[1],
     col = cursor[2] + 1,
     filetype = vim.bo[buf].filetype,
     dirty = vim.bo[buf].modified,
-    selection = vim.fn.mode():match '[vV\22]' and (vim.fn.getpos("'<")[2] .. '-' .. vim.fn.getpos("'>")[2]) or nil,
+    selection = selection,
     diagnostics = #diags,
   }
 end
@@ -433,7 +502,6 @@ local function on_event(event)
     if msg and msg.role == 'assistant' then
       if state.stream_start then
         state.stream_start = nil
-        scroll_to_end()
       else
         local text = {}
         for _, block in ipairs(msg.content or {}) do
@@ -445,34 +513,33 @@ local function on_event(event)
           append(table.concat(text, '\n'))
         end
       end
+      if msg.stopReason == 'error' then
+        append('! ' .. tostring(msg.errorMessage or 'request failed'), 'CodefishError')
+      end
       append ''
-      scroll_to_end()
+      scroll_to_end(true)
     elseif msg and msg.role == 'user' then
       local content = msg.content
+      local parts = {}
       if type(content) == 'string' then
-        append('> ' .. content)
+        parts[1] = content
       elseif type(content) == 'table' then
-        local parts = {}
         for _, block in ipairs(content) do
           if block.type == 'text' then
             parts[#parts + 1] = block.text
           end
         end
-        if #parts > 0 then
-          append('> ' .. table.concat(parts, '\n'))
-        end
       end
-      append ''
+      if #parts > 0 then
+        append('> ' .. table.concat(parts, '\n'), 'CodefishUser')
+        append ''
+      end
     end
-  elseif t == 'tool_execution_start' then
-    append('  · ' .. tostring(event.toolName))
-  elseif t == 'tool_execution_end' then
-    append ''
-  elseif t == 'agent_settled' then
-    append ''
   elseif t == 'extension_error' then
-    append('  ! ' .. tostring(event.error))
+    append('! ' .. tostring(event.error), 'CodefishError')
   end
+  -- Tool calls are deliberately invisible: the panel is the conversation,
+  -- not a trace of the agent's plumbing.
 end
 
 local function handle_line(line)
@@ -489,17 +556,36 @@ local function handle_line(line)
     return
   end
   if msg.type == 'extension_ui_request' then
-    -- Notify is fire-and-forget; dialogs are ignored for now.
     if msg.method == 'notify' then
-      notify(msg.message or '', msg.notifyType == 'error' and vim.log.levels.ERROR or vim.log.levels.INFO)
+      local text = msg.message or ''
+      local own = text:match '^codefish: (.*)$'
+      if own then
+        append(own, 'CodefishSystem')
+      elseif msg.notifyType == 'error' then
+        notify(text, vim.log.levels.ERROR)
+      end
     end
     return
   end
   on_event(msg)
 end
 
-local function start_pair(opts)
-  opts = opts or {}
+--- Environment for the pi child: inherits the caller's but drops pi's
+--- session-scoping variables. An nvim launched from inside a pi session (e.g.
+--- via the bash tool) inherits PI_SESSION_ID / PI_SESSION_FILE / PI_PROVIDER /
+--- PI_MODEL / PI_REASONING_LEVEL, and the pair child would then believe it
+--- belongs to that parent session and use its model. The pair is its own
+--- session. Provider credentials (PI_BIFROST_KEY, ANTHROPIC_API_KEY, ...) stay.
+local function build_env()
+  local env = vim.tbl_extend('force', {}, vim.fn.environ(), M.config.env or {})
+  for _, k in ipairs { 'PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL' } do
+    env[k] = nil
+  end
+  env.CODE_EDITOR_SOCKET = socket_path()
+  return env
+end
+
+local function start_pair()
   if state.job and state.job ~= 0 then
     return
   end
@@ -525,13 +611,16 @@ local function start_pair(opts)
     vim.list_extend(cmd, { '--thinking', M.config.thinking })
   end
 
-  local env = vim.tbl_extend('force', {}, M.config.env or {})
-  env.CODE_EDITOR_SOCKET = socket_path()
+  local env = build_env()
 
   local line_buf = ''
   local job = vim.fn.jobstart(cmd, {
     cwd = repo_root(),
     env = env,
+    -- env REPLACES the inherited environment: without clear_env, jobstart
+    -- merges env over the parent's, so a variable we removed from the table
+    -- (PI_MODEL etc.) would still leak through from the parent.
+    clear_env = true,
     on_stdout = function(_, data)
       -- jobstart's line splitting: data[1] continues a partial line from the
       -- previous callback, and data[#data] may itself be partial.
@@ -549,14 +638,14 @@ local function start_pair(opts)
     on_stderr = function(_, data)
       for _, line in ipairs(data) do
         if line ~= '' then
-          append('  [stderr] ' .. line)
+          append('[stderr] ' .. line, 'CodefishSystem')
         end
       end
     end,
     on_exit = function(_, code)
       state.job = nil
       append ''
-      append('[pair exited: ' .. tostring(code) .. ']')
+      append('[pair exited: ' .. tostring(code) .. ']', 'CodefishSystem')
     end,
   })
   if job <= 0 then
@@ -609,7 +698,7 @@ local function ensure_running()
   return true
 end
 
---- Capture the visual selection text, if the user is in visual mode.
+--- Capture the visual selection, if the user is in visual mode.
 local function capture_selection()
   local mode = vim.fn.mode()
   if not mode:match '[vV\22]' then
@@ -634,9 +723,7 @@ local function ask(text, selection)
   if selection and #selection > 0 then
     message = table.concat({ text, '', '<selection>', selection, '</selection>' }, '\n')
   end
-  show_panel()
-  append('> ' .. text)
-  append ''
+  show_panel(false)
   request({ type = 'prompt', message = message }, nil)
 end
 
@@ -668,36 +755,49 @@ local function composer(pending_selection)
   end, { buffer = buf, nowait = true })
 end
 
-local function pair_init()
+local function pair_init(arg)
   local root = repo_root()
   local cfgdir = vim.fn.expand '~/.pi/agent/sessions'
   local safe = '--' .. root:gsub('^/', ''):gsub('[/:]', '-') .. '--'
   local dir = cfgdir .. '/' .. safe
-  local files = vim.fn.glob(dir .. '/*.jsonl', false, true)
-  if #files == 0 then
-    notify('no planner sessions for this repo (' .. dir .. ')', vim.log.levels.WARN)
-    return
-  end
-  table.sort(files, function(a, b)
-    return vim.fn.getftime(a) > vim.fn.getftime(b)
-  end)
-  local chosen = files[1]
-  if #files > 1 then
-    vim.ui.select(files, { prompt = 'planner session:' }, function(choice)
-      if not choice then
-        return
-      end
-      state.planner = choice
-      if ensure_running() then
-        append('> /pair-init ' .. choice)
-        request { type = 'prompt', message = '/pair-init ' .. choice }
-      end
+  local chosen
+  if arg and arg ~= '' then
+    chosen = vim.fn.expand(arg)
+    if vim.fn.filereadable(chosen) == 0 then
+      notify('planner session not found: ' .. chosen, vim.log.levels.ERROR)
+      return
+    end
+  else
+    local files = vim.fn.glob(dir .. '/*.jsonl', false, true)
+    if #files == 0 then
+      notify('no planner sessions for this repo (' .. dir .. ')', vim.log.levels.WARN)
+      return
+    end
+    table.sort(files, function(a, b)
+      return vim.fn.getftime(a) > vim.fn.getftime(b)
     end)
-    return
+    if #files > 1 then
+      show_panel(true)
+      vim.ui.select(files, { prompt = 'planner session:' }, function(choice)
+        if not choice then
+          return
+        end
+        state.planner = choice
+        if ensure_running() then
+          append('> /pair-init ' .. vim.fn.fnamemodify(choice, ':t'), 'CodefishUser')
+          append ''
+          request { type = 'prompt', message = '/pair-init ' .. choice }
+        end
+      end)
+      return
+    end
+    chosen = files[1]
   end
   state.planner = chosen
+  show_panel(true)
   if ensure_running() then
-    append('> /pair-init ' .. chosen)
+    append('> /pair-init ' .. vim.fn.fnamemodify(chosen, ':t'), 'CodefishUser')
+    append ''
     request { type = 'prompt', message = '/pair-init ' .. chosen }
   end
 end
@@ -723,11 +823,10 @@ local function show_handoff()
           content = table.concat(parts, '\n')
         end
         append ''
-        append '── handoff note (paste into planner) ──'
-        append(tostring(content))
-        append '──────────────────────────────────────'
+        append('── handoff note (paste into planner) ──', 'CodefishHandoffHeader')
+        append(tostring(content), 'CodefishHandoff')
+        append('──────────────────────────────────────', 'CodefishHandoffHeader')
         append ''
-        scroll_to_end()
         return
       end
     end
@@ -735,10 +834,12 @@ local function show_handoff()
 end
 
 local function pair_refresh()
+  show_panel(true)
   if not ensure_running() then
     return
   end
-  append '> /pair-refresh'
+  append('> /pair-refresh', 'CodefishUser')
+  append ''
   request({ type = 'prompt', message = '/pair-refresh' }, function(resp)
     if resp.success then
       show_handoff()
@@ -747,11 +848,12 @@ local function pair_refresh()
 end
 
 local function pair_pulse(topic)
+  show_panel(false)
   if not ensure_running() then
     return
   end
   local text = topic and ('/pair-pulse ' .. topic) or '/pair-pulse'
-  append '· pulse'
+  append('· pulse', 'CodefishPulse')
   request { type = 'prompt', message = text }
 end
 
@@ -761,9 +863,11 @@ end
 
 function M.setup(user)
   M.config = vim.tbl_deep_extend('force', M.config, user or {})
+  setup_highlights()
 
-  -- commands
-  vim.api.nvim_create_user_command('PairInit', pair_init, { desc = 'Seed the codefish pair from a planner session' })
+  vim.api.nvim_create_user_command('PairInit', function(args)
+    pair_init(args.args ~= '' and args.args or nil)
+  end, { nargs = '?', desc = 'Seed the codefish pair from a planner session' })
   vim.api.nvim_create_user_command('PairRefresh', pair_refresh, { desc = 'Refresh the pair from the planner' })
   vim.api.nvim_create_user_command('PairAsk', function(args)
     ask(args.args)
@@ -798,11 +902,18 @@ end
 M._test = {
   start_socket = start_socket,
   stop_socket = stop_socket,
+  start_pair = start_pair,
+  stop_pair = stop_pair,
+  build_env = build_env,
   socket_path = socket_path,
   session_dir = session_dir,
   ensure_buf = ensure_buf,
   append = append,
   is_visible = is_visible,
+  handle_line = handle_line,
+  on_event = on_event,
+  ns = ns,
+  state = state,
 }
 
 return M
