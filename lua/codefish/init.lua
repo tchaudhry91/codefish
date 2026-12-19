@@ -62,6 +62,8 @@ local state = {
   planner = nil,
   -- last non-panel window the user was in (target for navigation)
   last_edit_win = nil,
+  -- whether the transient 'working' line is shown (it is always the last line)
+  status_active = false,
 }
 
 -- ---------------------------------------------------------------------------
@@ -317,6 +319,17 @@ end
 -- panel rendering
 -- ---------------------------------------------------------------------------
 
+--- Number of lines that are conversation content. The transient status line,
+--- when shown, is the last line and is excluded from this count so appends and
+--- stream replacements always land before it.
+local function content_count(buf)
+  local count = vim.api.nvim_buf_line_count(buf)
+  if state.status_active and count > 1 then
+    return count - 1
+  end
+  return count
+end
+
 local function append(text, hl)
   local buf = ensure_buf()
   local lines = vim.split(tostring(text or ''), '\n', { plain = true })
@@ -327,17 +340,20 @@ local function append(text, hl)
   local count = vim.api.nvim_buf_line_count(buf)
   -- A fresh buffer starts with one empty line; drop it so the first append is line 1.
   local fresh = count == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ''
-  vim.bo[buf].modifiable = true
+  local edge = content_count(buf)
   if fresh then
-    vim.api.nvim_buf_set_lines(buf, 0, 1, false, lines)
-  else
-    vim.api.nvim_buf_set_lines(buf, -1, -1, false, lines)
+    edge = 0
+  end
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, edge, edge, false, lines)
+  if fresh then
+    -- drop the placeholder line, which is now after the inserted lines
+    vim.api.nvim_buf_set_lines(buf, #lines, #lines + 1, false, {})
   end
   if hl then
-    local first = fresh and 0 or count
     for i = 1, #lines do
       if lines[i] ~= '' then
-        vim.api.nvim_buf_add_highlight(buf, ns, hl, first + i - 1, 0, -1)
+        vim.api.nvim_buf_add_highlight(buf, ns, hl, edge + i - 1, 0, -1)
       end
     end
   end
@@ -347,7 +363,8 @@ local function append(text, hl)
   end
 end
 
---- Replace the streamed block (from `state.stream_start` to the end) with `text`.
+--- Replace the streamed block (from `state.stream_start` to the end of content)
+--- with `text`. The transient status line, if present, is left in place.
 local function replace_stream(text)
   local buf = state.buf
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -355,7 +372,7 @@ local function replace_stream(text)
   end
   local follow = at_bottom()
   local start = state.stream_start
-  local count = vim.api.nvim_buf_line_count(buf)
+  local count = content_count(buf)
   local lines = vim.split(tostring(text or ''), '\n', { plain = true })
   if #lines == 0 then
     lines = { '' }
@@ -376,7 +393,7 @@ local function begin_stream()
   local buf = ensure_buf()
   local count = vim.api.nvim_buf_line_count(buf)
   local fresh = count == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ''
-  state.stream_start = fresh and 1 or count + 1
+  state.stream_start = fresh and 1 or content_count(buf) + 1
   state.streaming = {}
 end
 
@@ -594,8 +611,45 @@ local function send(cmd)
   return id
 end
 
+--- Show or clear the transient working line. It is always the last line of
+--- the buffer; appends and stream replacements insert before it.
+local function set_status_line(text)
+  local buf = state.buf
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+    return
+  end
+  local follow = at_bottom()
+  vim.bo[buf].modifiable = true
+  local count = vim.api.nvim_buf_line_count(buf)
+  if state.status_active and count > 1 then
+    vim.api.nvim_buf_set_lines(buf, count - 1, count, false, {})
+    count = count - 1
+  end
+  state.status_active = false
+  if text and text ~= '' then
+    vim.api.nvim_buf_set_lines(buf, count, count, false, { text })
+    state.status_active = true
+    vim.api.nvim_buf_add_highlight(buf, ns, 'CodefishSystem', count, 0, -1)
+  end
+  vim.bo[buf].modifiable = false
+  if follow then
+    scroll_to_end(true)
+  end
+end
+
 local function on_event(event)
   local t = event.type
+  if t == 'agent_start' then
+    set_status_line '⋯ thinking'
+  elseif t == 'agent_settled' then
+    set_status_line(nil)
+  elseif t == 'tool_execution_start' then
+    -- Hidden from the conversation, but the user should still know the pair is
+    -- busy rather than stuck.
+    set_status_line '⋯ working'
+  elseif t == 'message_end' then
+    set_status_line(nil)
+  end
   if t == 'message_update' then
     local ev = event.assistantMessageEvent or {}
     if ev.type == 'text_delta' then
@@ -1005,7 +1059,9 @@ function M.setup(user)
   vim.api.nvim_create_user_command('PairStop', stop_pair, { desc = 'Stop the codefish pair' })
 
   if M.config.keys then
-    vim.keymap.set({ 'n', 't', 'x', 'v' }, M.config.keymaps.toggle, panel_toggle, { desc = 'Toggle codefish panel' })
+    -- Normal mode only: this is the same slot as the terminal toggle, and a
+    -- terminal-mode mapping would swallow space/p while the user is typing there.
+    vim.keymap.set('n', M.config.keymaps.toggle, panel_toggle, { desc = 'Toggle codefish panel' })
     vim.keymap.set('n', M.config.keymaps.ask, function()
       composer()
     end, { desc = 'Ask codefish' })

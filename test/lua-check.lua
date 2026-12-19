@@ -29,11 +29,17 @@ assert_eq(vim.bo[buf].modifiable, false, 'buffer is read-only after append')
 local ok = pcall(vim.api.nvim_buf_set_lines, buf, 0, 1, false, { 'x' })
 assert_eq(ok, false, 'direct edits to the panel buffer are rejected')
 
--- 2c. tool calls are invisible in the panel
+-- 2c. tool calls leave the conversation untouched; they only move a transient
+-- 'working' status line, which clears when the agent settles
 local before = vim.api.nvim_buf_line_count(buf)
 c._test.on_event({ type = 'tool_execution_start', toolName = 'bash', args = { command = 'ls' } })
+local busy_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+assert_eq(busy_lines[#busy_lines], '⋯ working', 'tool execution shows a working line')
+assert_eq(#busy_lines, before + 1, 'tool execution adds only the working line')
+c._test.on_event({ type = 'agent_settled' })
+local settled = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+assert_eq(#settled, before, 'settling removes the working line')
 c._test.on_event({ type = 'tool_execution_end', toolName = 'bash', isError = false })
-assert_eq(vim.api.nvim_buf_line_count(buf), before, 'tool execution adds nothing to the panel')
 
 -- 2d. streamed assistant text lands at the tail and is replaced, not appended, per delta
 c._test.on_event({ type = 'message_update', assistantMessageEvent = { type = 'text_delta', delta = 'hello' } })
@@ -54,6 +60,24 @@ for _, l in ipairs(lines) do
   end
 end
 assert(has_err, 'assistant errors are shown in the panel')
+
+-- 2f. a status line stays last while content streams in, then clears
+c._test.on_event({ type = 'agent_start' })
+lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+assert(lines[#lines]:match '⋯ thinking', 'agent_start shows a thinking line')
+c._test.on_event({ type = 'message_update', assistantMessageEvent = { type = 'text_delta', delta = 'streamed' } })
+lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+assert(lines[#lines]:match '⋯ thinking', 'status line stays after content')
+assert(lines[#lines - 1]:match 'streamed', 'streamed text lands before the status line')
+c._test.on_event({ type = 'message_end', message = { role = 'assistant', content = {}, stopReason = 'stop' } })
+lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+local leaked = false
+for _, l in ipairs(lines) do
+  if l:match '⋯ ' then
+    leaked = true
+  end
+end
+assert(not leaked, 'status line is cleared after the message ends')
 
 -- 3. pulse lines are highlighted
 c._test.append('· pulse', 'CodefishPulse')
