@@ -47,6 +47,11 @@ How you work:
   attached to each of the user's messages; use the tools when you need more.
   Read the live buffer, not the file on disk, when the user has unsaved changes.
 - Ask for editor state before guessing which line or symbol the user means.
+  editor_state lists the editing windows (id, file, current) so you can see
+  which window holds what.
+- Navigation (editor_open / editor_goto) takes an optional window hint. Pick
+  the window the user is talking about: the one already showing that file when
+  there is one, otherwise the current editing window. Never aim at the panel.
 - Prefer a concrete edit over a long explanation. When the user asks for a
   local, well-understood change, go ahead and apply it. For anything structural,
   ask first.
@@ -60,6 +65,13 @@ How you work:
 // editor socket client (nvim hosts, we connect)
 // ---------------------------------------------------------------------------
 
+interface EditorWindow {
+  id: number;
+  file?: string;
+  filetype?: string;
+  current?: boolean;
+}
+
 interface EditorState {
   file?: string;
   line?: number;
@@ -68,6 +80,8 @@ interface EditorState {
   dirty?: boolean;
   selection?: string;
   diagnostics?: number;
+  window?: number;
+  windows?: EditorWindow[];
 }
 
 /** One editor-state line, attached to every user prompt. */
@@ -296,16 +310,27 @@ export default function codefish(pi: ExtensionAPI): void {
     pi.registerTool({
       name: "editor_open",
       label: "editor open",
-      description: "Open a file in the editor, optionally at a line and column.",
-      promptSnippet: "Open a file in the editor at a location.",
+      description:
+        "Open a file in an editing window, optionally at a line and column. " +
+        "Pass `window` to choose which window (from editor_state's windows list); " +
+        "omit it and nvim picks the window already showing that file, or the current editing window.",
+      promptSnippet: "Open a file in the editor window the user means.",
       parameters: Type.Object({
         path: Type.String({ description: "File to open." }),
         line: Type.Optional(Type.Integer({ minimum: 1 })),
         col: Type.Optional(Type.Integer({ minimum: 1 })),
+        window: Type.Optional(
+          Type.Integer({ description: "Window id to open in (see editor_state.windows). Omit to let nvim choose." }),
+        ),
       }),
       async execute(_id, params) {
         const result = editor
-          ? await editor.call("editor_open", { path: params.path, line: params.line, col: params.col })
+          ? await editor.call("editor_open", {
+              path: params.path,
+              line: params.line,
+              col: params.col,
+              window: params.window,
+            })
           : undefined;
         return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }], details: {} };
       },
@@ -314,14 +339,19 @@ export default function codefish(pi: ExtensionAPI): void {
     pi.registerTool({
       name: "editor_goto",
       label: "editor goto",
-      description: "Move the cursor to a line and column in the current buffer.",
-      promptSnippet: "Move the cursor in the current buffer.",
+      description:
+        "Move the cursor to a line and column in an editing window. Omit `window` to use the " +
+        "window the user is currently editing in.",
+      promptSnippet: "Move the cursor in the editing window the user means.",
       parameters: Type.Object({
         line: Type.Integer({ minimum: 1 }),
         col: Type.Optional(Type.Integer({ minimum: 1 })),
+        window: Type.Optional(Type.Integer({ description: "Window id from editor_state.windows." })),
       }),
       async execute(_id, params) {
-        const result = editor ? await editor.call("editor_goto", { line: params.line, col: params.col }) : undefined;
+        const result = editor
+          ? await editor.call("editor_goto", { line: params.line, col: params.col, window: params.window })
+          : undefined;
         return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }], details: {} };
       },
     });

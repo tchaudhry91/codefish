@@ -143,5 +143,44 @@ vim.wait(3000, function()
 end)
 assert(result2 and result2.result and result2.result.error, 'unknown method errors')
 
+-- 8. navigation never lands in the panel, and prefers the editing window
+-- Set up two editing windows plus the panel.
+local edit1 = vim.api.nvim_get_current_win()
+vim.api.nvim_buf_set_name(0, '/tmp/codefish-test-file.lua')
+vim.bo.filetype = 'lua'
+vim.cmd('vsplit')
+local edit2 = vim.api.nvim_get_current_win()
+vim.cmd('enew')
+vim.api.nvim_buf_set_name(0, '/tmp/codefish-test-other.lua')
+vim.bo.filetype = 'lua'
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'a', 'b', 'c' })
+c._test.state.last_edit_win = edit2
+
+-- the panel opens without stealing focus
+local before_win = vim.api.nvim_get_current_win()
+c._test.show_panel()
+assert_eq(vim.api.nvim_get_current_win(), before_win, 'show_panel does not steal focus')
+
+-- editor_state reports an editing window, never the panel
+c._test.state.last_edit_win = edit2
+vim.api.nvim_set_current_win(edit2)
+local st = c._test.editor_state()
+assert_eq(st.window, edit2, 'editor_state reports the editing window')
+assert(st.file and st.file:match 'codefish%-test%-other%.lua', 'editor_state reports the editing file: ' .. vim.inspect(st.file))
+assert(st.windows and #st.windows >= 2, 'editor_state lists editing windows')
+
+-- goto targets an editing window even when the current window is the panel
+c._test.state.last_edit_win = edit1
+vim.fn.writefile({ 'line1', 'line2', 'line3', 'line4' }, '/tmp/codefish-test-file.lua')
+vim.cmd('edit! /tmp/codefish-test-file.lua')
+local ok_open, res = c._test.editor_open({ path = '/tmp/codefish-test-file.lua', line = 3 })
+assert(ok_open and res.ok, 'editor_open succeeds')
+assert(vim.api.nvim_win_get_buf(vim.api.nvim_get_current_win()) ~= c._test.state.buf, 'focus is not in the panel')
+local win_bufs = {}
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+  win_bufs[w] = vim.api.nvim_win_get_buf(w)
+end
+assert(win_bufs[edit1] ~= c._test.state.buf, 'panel is not in the editing window')
+
 c._test.stop_socket()
 print('lua-check: PASS')

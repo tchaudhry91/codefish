@@ -59,6 +59,8 @@ local state = {
   clients = {},
   -- planner session chosen for this repo
   planner = nil,
+  -- last non-panel window the user was in (target for navigation)
+  last_edit_win = nil,
 }
 
 -- ---------------------------------------------------------------------------
@@ -168,6 +170,71 @@ local function is_visible()
   return state.win and vim.api.nvim_win_is_valid(state.win) and vim.api.nvim_win_get_buf(state.win) == state.buf
 end
 
+--- A window that can hold code: not the panel, not a sidebar, not a float,
+--- not a terminal. nvim-tree and friends are excluded by filetype name.
+local function is_editing_win(win)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return false
+  end
+  if state.win and win == state.win then
+    return false
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  if cfg.relative ~= '' then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local ft = vim.bo[buf].filetype
+  if ft == 'codefish' or ft == 'NvimTree' or ft == 'Trouble' or ft == 'toggleterm' or ft == 'qf' then
+    return false
+  end
+  if vim.bo[buf].buftype ~= '' then
+    return false
+  end
+  return true
+end
+
+--- Remember the window the user was editing in, so navigation never lands in
+--- the panel or a sidebar.
+local function remember_edit_win()
+  local win = vim.api.nvim_get_current_win()
+  if is_editing_win(win) then
+    state.last_edit_win = win
+  end
+end
+
+--- Pick the window navigation should target.
+--- `hint` is an optional window id or buffer path from the caller.
+local function pick_target_win(hint)
+  if type(hint) == 'number' and is_editing_win(hint) then
+    return hint
+  end
+  if type(hint) == 'string' and hint ~= '' and hint ~= 'auto' and hint ~= 'current' then
+    -- caller named a file: prefer a window already showing it
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if is_editing_win(win) then
+        local b = vim.api.nvim_win_get_buf(win)
+        local name = vim.api.nvim_buf_get_name(b)
+        if name == hint or vim.fn.fnamemodify(name, ':.') == hint then
+          return win
+        end
+      end
+    end
+  end
+  if is_editing_win(vim.api.nvim_get_current_win()) then
+    return vim.api.nvim_get_current_win()
+  end
+  if is_editing_win(state.last_edit_win) then
+    return state.last_edit_win
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if is_editing_win(win) then
+      return win
+    end
+  end
+  return nil
+end
+
 --- Default placement: a plain vertical split on the left, like nvim-tree.
 local function default_open(buf)
   vim.cmd('topleft ' .. math.floor(M.config.width) .. 'vsplit')
@@ -192,30 +259,38 @@ local function scroll_to_end(force)
   end
 end
 
-local function show_panel(focus)
+--- Show the panel without ever moving the cursor into it. Opening a split or
+--- calling a user `open()` changes the current window; we always restore the
+--- window the user was in.
+local function show_panel()
   local buf = ensure_buf()
-  if not is_visible() then
-    local cur = vim.api.nvim_get_current_win()
-    local open = M.config.open
-    local win
-    if type(open) == 'function' then
-      win = open(buf, M.config)
-    end
-    if not (win and vim.api.nvim_win_is_valid(win)) then
-      win = default_open(buf)
-    end
-    if vim.api.nvim_win_get_buf(win) ~= buf then
-      vim.api.nvim_win_set_buf(win, buf)
-    end
-    state.win = win
-    apply_window_opts(win)
-    scroll_to_end(true)
-    if not focus and vim.api.nvim_win_is_valid(cur) and cur ~= win then
-      vim.api.nvim_set_current_win(cur)
-    end
-  elseif focus and state.win then
-    vim.api.nvim_set_current_win(state.win)
+  if is_visible() then
+    return
   end
+  local cur = vim.api.nvim_get_current_win()
+  local open = M.config.open
+  local win
+  if type(open) == 'function' then
+    win = open(buf, M.config)
+  end
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    win = default_open(buf)
+  end
+  if vim.api.nvim_win_get_buf(win) ~= buf then
+    vim.api.nvim_win_set_buf(win, buf)
+  end
+  state.win = win
+  apply_window_opts(win)
+  -- The panel is a read-only log: never leave the cursor parked in it.
+  if vim.api.nvim_win_is_valid(cur) and cur ~= win then
+    vim.api.nvim_set_current_win(cur)
+  elseif vim.api.nvim_get_current_win() == win then
+    local target = pick_target_win()
+    if target then
+      vim.api.nvim_set_current_win(target)
+    end
+  end
+  scroll_to_end(true)
 end
 
 local function close_panel()
@@ -229,7 +304,7 @@ local function panel_toggle()
   if is_visible() then
     close_panel()
   else
-    show_panel(true)
+    show_panel()
   end
 end
 
@@ -310,10 +385,16 @@ end
 -- ---------------------------------------------------------------------------
 
 local function editor_state()
-  local buf = vim.api.nvim_get_current_buf()
+  -- Report what the *user* is looking at. Focus is never in the panel, but if
+  -- the socket is queried while it is, fall back to the last editing window.
+  local win = vim.api.nvim_get_current_win()
+  if not is_editing_win(win) then
+    win = pick_target_win() or win
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
   local name = vim.api.nvim_buf_get_name(buf)
   local rel = name ~= '' and vim.fn.fnamemodify(name, ':.') or nil
-  local cursor = vim.api.nvim_win_get_cursor(0)
+  local cursor = vim.api.nvim_win_get_cursor(win)
   local diags = vim.diagnostic.get(buf)
   local mode = vim.fn.mode()
   local selection = nil
@@ -321,6 +402,19 @@ local function editor_state()
     local a = vim.fn.getpos "'<"
     local b = vim.fn.getpos "'>"
     selection = tostring(a[2]) .. '-' .. tostring(b[2])
+  end
+  local windows = {}
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if is_editing_win(w) then
+      local wb = vim.api.nvim_win_get_buf(w)
+      local wn = vim.api.nvim_buf_get_name(wb)
+      windows[#windows + 1] = {
+        id = w,
+        file = wn ~= '' and vim.fn.fnamemodify(wn, ':.') or nil,
+        filetype = vim.bo[wb].filetype,
+        current = w == win,
+      }
+    end
   end
   return {
     file = rel,
@@ -330,6 +424,8 @@ local function editor_state()
     dirty = vim.bo[buf].modified,
     selection = selection,
     diagnostics = #diags,
+    window = win,
+    windows = windows,
   }
 end
 
@@ -386,17 +482,30 @@ local function handle_request(client, msg)
       end
       respond(result)
     elseif method == 'editor_open' then
-      vim.cmd.edit(vim.fn.fnameescape(params.path))
-      if params.line then
-        local col = (params.col or 1) - 1
-        vim.api.nvim_win_set_cursor(0, { params.line, col })
+      local target = pick_target_win(params.window or params.path)
+      if not target then
+        respond { ok = false, error = 'no editing window to open into' }
+      else
+        -- Run :edit inside the target window without moving the user's focus.
+        vim.api.nvim_win_call(target, function()
+          vim.cmd.edit(vim.fn.fnameescape(params.path))
+          if params.line then
+            local col = (params.col or 1) - 1
+            vim.api.nvim_win_set_cursor(target, { params.line, col })
+          end
+        end)
+        respond { ok = true, window = target }
       end
-      respond { ok = true }
     elseif method == 'editor_goto' then
-      local line = params.line or 1
-      local col = (params.col or 1) - 1
-      vim.api.nvim_win_set_cursor(0, { line, col })
-      respond { ok = true }
+      local target = pick_target_win(params.window or params.path)
+      if not target then
+        respond { ok = false, error = 'no editing window' }
+      else
+        local line = params.line or 1
+        local col = (params.col or 1) - 1
+        vim.api.nvim_win_set_cursor(target, { line, col })
+        respond { ok = true, window = target }
+      end
     else
       respond { error = 'unknown method: ' .. tostring(method) }
     end
@@ -723,7 +832,7 @@ local function ask(text, selection)
   if selection and #selection > 0 then
     message = table.concat({ text, '', '<selection>', selection, '</selection>' }, '\n')
   end
-  show_panel(false)
+  show_panel()
   request({ type = 'prompt', message = message }, nil)
 end
 
@@ -755,6 +864,14 @@ local function composer(pending_selection)
   end, { buffer = buf, nowait = true })
 end
 
+--- Short label for a session path: the session id at the end of the filename.
+local function session_label(path)
+  local name = vim.fn.fnamemodify(path, ':t')
+  -- <timestamp>_<uuid>.jsonl -> uuid (first 8 chars are enough to tell apart)
+  local id = name:match '_(.+)%.jsonl$' or name
+  return id
+end
+
 local function pair_init(arg)
   local root = repo_root()
   local cfgdir = vim.fn.expand '~/.pi/agent/sessions'
@@ -777,8 +894,12 @@ local function pair_init(arg)
       return vim.fn.getftime(a) > vim.fn.getftime(b)
     end)
     if #files > 1 then
-      show_panel(true)
-      vim.ui.select(files, { prompt = 'planner session:' }, function(choice)
+      vim.ui.select(files, {
+        prompt = 'planner session:',
+        format_item = function(path)
+          return session_label(path)
+        end,
+      }, function(choice)
         if not choice then
           return
         end
@@ -794,7 +915,7 @@ local function pair_init(arg)
     chosen = files[1]
   end
   state.planner = chosen
-  show_panel(true)
+  show_panel()
   if ensure_running() then
     append('> /pair-init ' .. vim.fn.fnamemodify(chosen, ':t'), 'CodefishUser')
     append ''
@@ -834,7 +955,7 @@ local function show_handoff()
 end
 
 local function pair_refresh()
-  show_panel(true)
+  show_panel()
   if not ensure_running() then
     return
   end
@@ -848,7 +969,7 @@ local function pair_refresh()
 end
 
 local function pair_pulse(topic)
-  show_panel(false)
+  show_panel()
   if not ensure_running() then
     return
   end
@@ -905,6 +1026,23 @@ M._test = {
   start_pair = start_pair,
   stop_pair = stop_pair,
   build_env = build_env,
+  show_panel = show_panel,
+  is_editing_win = is_editing_win,
+  pick_target_win = pick_target_win,
+  editor_state = editor_state,
+  editor_open = function(params)
+    local target = pick_target_win(params.window or params.path)
+    if not target then
+      return false, { ok = false, error = 'no editing window to open into' }
+    end
+    vim.api.nvim_win_call(target, function()
+      vim.cmd.edit(vim.fn.fnameescape(params.path))
+      if params.line then
+        vim.api.nvim_win_set_cursor(target, { params.line, (params.col or 1) - 1 })
+      end
+    end)
+    return true, { ok = true, window = target }
+  end,
   socket_path = socket_path,
   session_dir = session_dir,
   ensure_buf = ensure_buf,
