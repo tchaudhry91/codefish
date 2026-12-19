@@ -1,0 +1,808 @@
+-- codefish — a Stockfish-style implementation partner for Neovim.
+--
+-- The plugin is a thin viewer for a `pi --mode rpc` child process: it owns the
+-- panel buffer, the composer float, and the editor socket the pair extension
+-- connects to. The pair's prompt and tools live in pi/pair.ts, shipped with
+-- this plugin.
+--
+-- The panel's *placement* is the user's choice (see `config.open`). codefish
+-- only guarantees it has a buffer and a window when it is visible.
+
+local M = {}
+
+local defaults = {
+  cmd = { 'pi' },
+  -- Extra args passed to pi. The plugin always appends --mode rpc, -e <pair.ts>,
+  -- --pair, and --session-dir.
+  pi_args = {},
+  width = 45,
+  height = 12,
+  -- Window placement for the panel: a function (buf, cfg) that opens a window,
+  -- or nil / "auto" for a plain vsplit of `width` columns.
+  open = nil,
+  -- Keymaps are NOT installed by default; set `keys = true` to opt in, or map
+  -- the user commands yourself.
+  keys = false,
+  keymaps = {
+    toggle = '<leader>p',
+    ask = '<leader>pa',
+  },
+  -- Where pair sessions live (throwaway, outside ~/.pi/agent/sessions).
+  session_dir = nil, -- nil = $XDG_STATE_HOME/codefish/<repo-hash>
+  -- Path to the pair extension; nil = <plugin root>/pi/pair.ts
+  extension = nil,
+  -- Environment passed to the pi child, e.g. CODE_EDITOR_SOCKET is added by us.
+  env = {},
+  -- Optional model/thinking overrides, appended to pi's argv when set.
+  model = nil,
+  thinking = nil,
+}
+
+M.config = vim.deepcopy(defaults)
+
+---@class codefish.State
+local state = {
+  buf = nil,
+  win = nil,
+  job = nil,
+  rpc_id = 0,
+  pending = {},
+  buf_line = nil,
+  -- streaming assistant text: contentIndex -> string
+  streaming = {},
+  -- editor socket
+  sock = nil,
+  clients = {},
+  next_client_id = 0,
+  -- planner session chosen for this repo
+  planner = nil,
+  -- rendered message log for the panel
+  lines = {},
+}
+
+-- ---------------------------------------------------------------------------
+-- small helpers
+-- ---------------------------------------------------------------------------
+
+local function plugin_root()
+  local source = debug.getinfo(1, 'S').source
+  local path = source:sub(1, 1) == '@' and source:sub(2) or source
+  -- .../codefish/lua/codefish/init.lua -> .../codefish
+  return vim.fn.fnamemodify(path, ':h:h:h')
+end
+
+local function repo_root()
+  local ok, out = pcall(function()
+    return vim.trim(vim.fn.system { 'git', 'rev-parse', '--show-toplevel' })
+  end)
+  if ok and vim.v.shell_error == 0 and out ~= '' then
+    return out
+  end
+  return vim.fn.getcwd()
+end
+
+local function repo_hash(root)
+  -- small stable hash; not cryptographic, just a directory name
+  local h = 0
+  for i = 1, #root do
+    h = (h * 31 + root:byte(i)) % 0x7fffffff
+  end
+  return tostring(h)
+end
+
+local function session_dir()
+  if M.config.session_dir then
+    return M.config.session_dir
+  end
+  local base = vim.env.XDG_STATE_HOME or (vim.env.HOME .. '/.local/state')
+  return base .. '/codefish/' .. repo_hash(repo_root())
+end
+
+local function extension_path()
+  if M.config.extension then
+    return M.config.extension
+  end
+  return plugin_root() .. '/pi/pair.ts'
+end
+
+local function socket_path()
+  local base = vim.env.XDG_RUNTIME_DIR or '/tmp'
+  return base .. '/codefish-' .. repo_hash(repo_root()) .. '.sock'
+end
+
+local function notify(msg, level)
+  vim.notify('codefish: ' .. msg, level or vim.log.levels.INFO)
+end
+
+-- ---------------------------------------------------------------------------
+-- panel buffer
+-- ---------------------------------------------------------------------------
+
+local function ensure_buf()
+  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+    return state.buf
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, 'codefish://pair')
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'hide'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modifiable = true
+  vim.bo[buf].filetype = 'codefish'
+  vim.bo[buf].buflisted = false
+  state.buf = buf
+  return buf
+end
+
+local function is_visible()
+  return state.win and vim.api.nvim_win_is_valid(state.win) and vim.api.nvim_win_get_buf(state.win) == state.buf
+end
+
+--- Default placement: a plain vertical split on the left, like nvim-tree.
+local function default_open(buf)
+  vim.cmd('topleft ' .. math.floor(M.config.width) .. 'vsplit')
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].wrap = true
+  vim.wo[win].signcolumn = 'no'
+  vim.wo[win].list = false
+  return win
+end
+
+local function show_panel()
+  local buf = ensure_buf()
+  if not is_visible() then
+    local open = M.config.open
+    if type(open) == 'function' then
+      state.win = open(buf, M.config)
+    else
+      state.win = default_open(buf)
+    end
+  elseif state.win then
+    vim.api.nvim_set_current_win(state.win)
+  end
+end
+
+local function close_panel()
+  if is_visible() then
+    pcall(vim.api.nvim_win_close, state.win, true)
+  end
+  state.win = nil
+end
+
+local function panel_toggle()
+  if is_visible() then
+    close_panel()
+  else
+    show_panel()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- panel rendering
+-- ---------------------------------------------------------------------------
+
+local function append(text)
+  local buf = ensure_buf()
+  local lines = {}
+  for _, l in ipairs(vim.split(tostring(text or ''), '\n', { plain = true })) do
+    lines[#lines + 1] = l
+  end
+  if #lines == 0 then
+    lines = { '' }
+  end
+  vim.bo[buf].modifiable = true
+  -- A fresh buffer starts with one empty line; drop it so the first append is line 1.
+  if vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == '' then
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, lines)
+  else
+    vim.api.nvim_buf_set_lines(buf, -1, -1, false, lines)
+  end
+  vim.bo[buf].modifiable = false
+end
+
+local function scroll_to_end()
+  if is_visible() then
+    vim.api.nvim_win_set_cursor(state.win, { vim.api.nvim_buf_line_count(state.buf), 0 })
+  end
+end
+
+--- Replace the streamed block (from `state.stream_start` to the end) with `text`.
+local function replace_stream(text)
+  local buf = state.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local start = state.stream_start
+  local count = vim.api.nvim_buf_line_count(buf)
+  local lines = vim.split(tostring(text or ''), '\n', { plain = true })
+  if #lines == 0 then
+    lines = { '' }
+  end
+  vim.bo[buf].modifiable = true
+  if start and start >= 1 and start <= count then
+    vim.api.nvim_buf_set_lines(buf, start - 1, count, false, lines)
+  else
+    vim.api.nvim_buf_set_lines(buf, count, count, false, lines)
+  end
+  vim.bo[buf].modifiable = false
+  scroll_to_end()
+end
+
+local function begin_stream()
+  local buf = ensure_buf()
+  -- block starts on the line after what is already there
+  state.stream_start = vim.api.nvim_buf_line_count(buf) + 1
+  state.streaming = {}
+end
+
+local function stream_delta(delta)
+  state.streaming[#state.streaming + 1] = delta
+  replace_stream(table.concat(state.streaming))
+end
+
+-- ---------------------------------------------------------------------------
+-- editor socket (we host; the pair extension connects)
+-- ---------------------------------------------------------------------------
+
+local function editor_state()
+  local buf = vim.api.nvim_get_current_buf()
+  local name = vim.api.nvim_buf_get_name(buf)
+  local rel = name ~= '' and vim.fn.fnamemodify(name, ':.') or nil
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local diags = vim.diagnostic.get(buf)
+  return {
+    file = rel,
+    line = cursor[1],
+    col = cursor[2] + 1,
+    filetype = vim.bo[buf].filetype,
+    dirty = vim.bo[buf].modified,
+    selection = vim.fn.mode():match '[vV\22]' and (vim.fn.getpos("'<")[2] .. '-' .. vim.fn.getpos("'>")[2]) or nil,
+    diagnostics = #diags,
+  }
+end
+
+local function handle_request(client, msg)
+  local method = msg.method
+  local params = msg.params or {}
+  local result = {}
+
+  -- socket callbacks run in libuv's fast-event context; hop onto the main loop
+  -- before touching the editor.
+  local done = false
+  local function respond(value)
+    if done then
+      return
+    end
+    done = true
+    local payload = vim.json.encode { id = msg.id, result = value }
+    vim.schedule(function()
+      pcall(function()
+        client:write(payload .. '\n')
+      end)
+    end)
+  end
+
+  vim.schedule(function()
+    if method == 'editor_state' then
+      respond(editor_state())
+    elseif method == 'editor_buffers' then
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(b) then
+          result[#result + 1] = {
+            path = vim.api.nvim_buf_get_name(b),
+            filetype = vim.bo[b].filetype,
+            modified = vim.bo[b].modified,
+          }
+        end
+      end
+      respond(result)
+    elseif method == 'editor_diagnostics' then
+      local target = vim.api.nvim_get_current_buf()
+      if params.path then
+        target = vim.fn.bufnr(params.path)
+      end
+      if target and target > 0 then
+        for _, d in ipairs(vim.diagnostic.get(target)) do
+          result[#result + 1] = {
+            line = d.lnum + 1,
+            col = (d.col or 0) + 1,
+            severity = d.severity,
+            message = d.message,
+            source = d.source,
+          }
+        end
+      end
+      respond(result)
+    elseif method == 'editor_open' then
+      vim.cmd.edit(vim.fn.fnameescape(params.path))
+      if params.line then
+        local col = (params.col or 1) - 1
+        vim.api.nvim_win_set_cursor(0, { params.line, col })
+      end
+      respond { ok = true }
+    elseif method == 'editor_goto' then
+      local line = params.line or 1
+      local col = (params.col or 1) - 1
+      vim.api.nvim_win_set_cursor(0, { line, col })
+      respond { ok = true }
+    else
+      respond { error = 'unknown method: ' .. tostring(method) }
+    end
+  end)
+end
+
+local function start_socket()
+  if state.sock then
+    return
+  end
+  local path = socket_path()
+  pcall(vim.fn.delete, path)
+  local server = vim.uv.new_pipe(false)
+  server:bind(path)
+  server:listen(16, function(err)
+    if err then
+      notify('socket error: ' .. err, vim.log.levels.ERROR)
+      return
+    end
+    local client = vim.uv.new_pipe(false)
+    local ok, accept_err = server:accept(client)
+    if not ok then
+      notify('socket accept failed: ' .. tostring(accept_err), vim.log.levels.ERROR)
+      return
+    end
+    local buffer = ''
+    client:read_start(function(rerr, chunk)
+      if rerr or not chunk then
+        return
+      end
+      buffer = buffer .. chunk
+      local nl = buffer:find('\n', 1, true)
+      while nl do
+        local line = buffer:sub(1, nl - 1)
+        buffer = buffer:sub(nl + 1)
+        local parsed, msg = pcall(vim.json.decode, line)
+        if parsed and msg then
+          handle_request(client, msg)
+        end
+        nl = buffer:find('\n', 1, true)
+      end
+    end)
+    state.clients[#state.clients + 1] = client
+  end)
+  state.sock = server
+end
+
+local function stop_socket()
+  if state.sock then
+    pcall(function()
+      state.sock:close()
+    end)
+    state.sock = nil
+    pcall(vim.fn.delete, socket_path())
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- pi RPC child
+-- ---------------------------------------------------------------------------
+
+local function next_id()
+  state.rpc_id = state.rpc_id + 1
+  return tostring(state.rpc_id)
+end
+
+local function send(cmd)
+  if not state.job or state.job == 0 then
+    notify('pair is not running', vim.log.levels.WARN)
+    return nil
+  end
+  local id = next_id()
+  cmd.id = id
+  local ok = pcall(function()
+    vim.fn.chansend(state.job, vim.json.encode(cmd) .. '\n')
+  end)
+  if not ok then
+    notify('failed to send to pair', vim.log.levels.ERROR)
+    return nil
+  end
+  return id
+end
+
+local function on_event(event)
+  local t = event.type
+  if t == 'message_update' then
+    local ev = event.assistantMessageEvent or {}
+    if ev.type == 'text_delta' then
+      if not state.stream_start then
+        begin_stream()
+      end
+      stream_delta(ev.delta or '')
+    elseif ev.type == 'text_end' then
+      -- authoritative content for this block
+      state.streaming = { ev.content or '' }
+      replace_stream(table.concat(state.streaming))
+    end
+  elseif t == 'message_start' then
+    state.stream_start = nil
+    state.streaming = {}
+  elseif t == 'message_end' then
+    local msg = event.message
+    if msg and msg.role == 'assistant' then
+      if state.stream_start then
+        state.stream_start = nil
+        scroll_to_end()
+      else
+        local text = {}
+        for _, block in ipairs(msg.content or {}) do
+          if block.type == 'text' then
+            text[#text + 1] = block.text
+          end
+        end
+        if #text > 0 then
+          append(table.concat(text, '\n'))
+        end
+      end
+      append ''
+      scroll_to_end()
+    elseif msg and msg.role == 'user' then
+      local content = msg.content
+      if type(content) == 'string' then
+        append('> ' .. content)
+      elseif type(content) == 'table' then
+        local parts = {}
+        for _, block in ipairs(content) do
+          if block.type == 'text' then
+            parts[#parts + 1] = block.text
+          end
+        end
+        if #parts > 0 then
+          append('> ' .. table.concat(parts, '\n'))
+        end
+      end
+      append ''
+    end
+  elseif t == 'tool_execution_start' then
+    append('  · ' .. tostring(event.toolName))
+  elseif t == 'tool_execution_end' then
+    append ''
+  elseif t == 'agent_settled' then
+    append ''
+  elseif t == 'extension_error' then
+    append('  ! ' .. tostring(event.error))
+  end
+end
+
+local function handle_line(line)
+  local ok, msg = pcall(vim.json.decode, line)
+  if not ok or type(msg) ~= 'table' then
+    return
+  end
+  if msg.type == 'response' then
+    local resolve = state.pending[msg.id]
+    if resolve then
+      state.pending[msg.id] = nil
+      resolve(msg)
+    end
+    return
+  end
+  if msg.type == 'extension_ui_request' then
+    -- Notify is fire-and-forget; dialogs are ignored for now.
+    if msg.method == 'notify' then
+      notify(msg.message or '', msg.notifyType == 'error' and vim.log.levels.ERROR or vim.log.levels.INFO)
+    end
+    return
+  end
+  on_event(msg)
+end
+
+local function start_pair(opts)
+  opts = opts or {}
+  if state.job and state.job ~= 0 then
+    return
+  end
+  start_socket()
+
+  local cmd = vim.deepcopy(M.config.cmd)
+  for _, a in ipairs(M.config.pi_args or {}) do
+    cmd[#cmd + 1] = a
+  end
+  vim.list_extend(cmd, {
+    '--mode',
+    'rpc',
+    '-e',
+    extension_path(),
+    '--session-dir',
+    session_dir(),
+    '--pair',
+  })
+  if M.config.model then
+    vim.list_extend(cmd, { '--model', M.config.model })
+  end
+  if M.config.thinking then
+    vim.list_extend(cmd, { '--thinking', M.config.thinking })
+  end
+
+  local env = vim.tbl_extend('force', {}, M.config.env or {})
+  env.CODE_EDITOR_SOCKET = socket_path()
+
+  local line_buf = ''
+  local job = vim.fn.jobstart(cmd, {
+    cwd = repo_root(),
+    env = env,
+    on_stdout = function(_, data)
+      -- jobstart's line splitting: data[1] continues a partial line from the
+      -- previous callback, and data[#data] may itself be partial.
+      for i, line in ipairs(data) do
+        if i == 1 then
+          line_buf = line_buf .. line
+        else
+          if line_buf ~= '' then
+            handle_line(line_buf)
+          end
+          line_buf = line
+        end
+      end
+    end,
+    on_stderr = function(_, data)
+      for _, line in ipairs(data) do
+        if line ~= '' then
+          append('  [stderr] ' .. line)
+        end
+      end
+    end,
+    on_exit = function(_, code)
+      state.job = nil
+      append ''
+      append('[pair exited: ' .. tostring(code) .. ']')
+    end,
+  })
+  if job <= 0 then
+    notify('failed to start pi (is it on PATH?)', vim.log.levels.ERROR)
+    return
+  end
+  state.job = job
+end
+
+local function stop_pair()
+  if state.job and state.job ~= 0 then
+    vim.fn.jobstop(state.job)
+  end
+  state.job = nil
+  stop_socket()
+end
+
+--- Send a request and resolve when the response arrives.
+local function request(cmd, on_response, timeout)
+  local id = send(cmd)
+  if not id then
+    return
+  end
+  state.pending[id] = function(msg)
+    if on_response then
+      on_response(msg)
+    end
+  end
+  if timeout ~= false then
+    vim.defer_fn(function()
+      if state.pending[id] then
+        state.pending[id] = nil
+        notify('no response from pair for ' .. tostring(cmd.type), vim.log.levels.WARN)
+      end
+    end, 60000)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- commands
+-- ---------------------------------------------------------------------------
+
+local function ensure_running()
+  if not (state.job and state.job ~= 0) then
+    start_pair()
+    if not (state.job and state.job ~= 0) then
+      return false
+    end
+  end
+  return true
+end
+
+--- Capture the visual selection text, if the user is in visual mode.
+local function capture_selection()
+  local mode = vim.fn.mode()
+  if not mode:match '[vV\22]' then
+    return nil
+  end
+  local ok, lines = pcall(vim.fn.getregion, vim.fn.getpos 'v', vim.fn.getpos '.', { type = mode })
+  if ok and lines and #lines > 0 then
+    return table.concat(lines, '\n')
+  end
+  return nil
+end
+
+--- Send a prompt to the pair, optionally with a selection block.
+local function ask(text, selection)
+  if not text or text == '' then
+    return
+  end
+  if not ensure_running() then
+    return
+  end
+  local message = text
+  if selection and #selection > 0 then
+    message = table.concat({ text, '', '<selection>', selection, '</selection>' }, '\n')
+  end
+  show_panel()
+  append('> ' .. text)
+  append ''
+  request({ type = 'prompt', message = message }, nil)
+end
+
+local function composer(pending_selection)
+  local width = math.min(80, vim.o.columns - 8)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].modifiable = true
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    row = vim.o.lines - 3,
+    col = math.floor((vim.o.columns - width) / 2),
+    width = width,
+    height = 1,
+    style = 'minimal',
+    border = 'rounded',
+    title = ' ask codefish ',
+    title_pos = 'center',
+  })
+  vim.cmd 'startinsert!'
+  local function submit()
+    local text = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ''
+    pcall(vim.api.nvim_win_close, win, true)
+    ask(text, pending_selection)
+  end
+  vim.keymap.set({ 'n', 'i' }, '<CR>', submit, { buffer = buf, nowait = true })
+  vim.keymap.set({ 'n', 'i' }, '<Esc>', function()
+    pcall(vim.api.nvim_win_close, win, true)
+  end, { buffer = buf, nowait = true })
+end
+
+local function pair_init()
+  local root = repo_root()
+  local cfgdir = vim.fn.expand '~/.pi/agent/sessions'
+  local safe = '--' .. root:gsub('^/', ''):gsub('[/:]', '-') .. '--'
+  local dir = cfgdir .. '/' .. safe
+  local files = vim.fn.glob(dir .. '/*.jsonl', false, true)
+  if #files == 0 then
+    notify('no planner sessions for this repo (' .. dir .. ')', vim.log.levels.WARN)
+    return
+  end
+  table.sort(files, function(a, b)
+    return vim.fn.getftime(a) > vim.fn.getftime(b)
+  end)
+  local chosen = files[1]
+  if #files > 1 then
+    vim.ui.select(files, { prompt = 'planner session:' }, function(choice)
+      if not choice then
+        return
+      end
+      state.planner = choice
+      if ensure_running() then
+        append('> /pair-init ' .. choice)
+        request { type = 'prompt', message = '/pair-init ' .. choice }
+      end
+    end)
+    return
+  end
+  state.planner = chosen
+  if ensure_running() then
+    append('> /pair-init ' .. chosen)
+    request { type = 'prompt', message = '/pair-init ' .. chosen }
+  end
+end
+
+--- Fetch the last codefish-handoff custom message and show it in the panel.
+local function show_handoff()
+  request({ type = 'get_messages' }, function(resp)
+    if not resp.success then
+      return
+    end
+    local messages = resp.data and resp.data.messages or {}
+    for i = #messages, 1, -1 do
+      local m = messages[i]
+      if m.role == 'custom' and m.customType == 'codefish-handoff' then
+        local content = m.content
+        if type(content) == 'table' then
+          local parts = {}
+          for _, block in ipairs(content) do
+            if block.type == 'text' then
+              parts[#parts + 1] = block.text
+            end
+          end
+          content = table.concat(parts, '\n')
+        end
+        append ''
+        append '── handoff note (paste into planner) ──'
+        append(tostring(content))
+        append '──────────────────────────────────────'
+        append ''
+        scroll_to_end()
+        return
+      end
+    end
+  end)
+end
+
+local function pair_refresh()
+  if not ensure_running() then
+    return
+  end
+  append '> /pair-refresh'
+  request({ type = 'prompt', message = '/pair-refresh' }, function(resp)
+    if resp.success then
+      show_handoff()
+    end
+  end)
+end
+
+local function pair_pulse(topic)
+  if not ensure_running() then
+    return
+  end
+  local text = topic and ('/pair-pulse ' .. topic) or '/pair-pulse'
+  append '· pulse'
+  request { type = 'prompt', message = text }
+end
+
+-- ---------------------------------------------------------------------------
+-- public API
+-- ---------------------------------------------------------------------------
+
+function M.setup(user)
+  M.config = vim.tbl_deep_extend('force', M.config, user or {})
+
+  -- commands
+  vim.api.nvim_create_user_command('PairInit', pair_init, { desc = 'Seed the codefish pair from a planner session' })
+  vim.api.nvim_create_user_command('PairRefresh', pair_refresh, { desc = 'Refresh the pair from the planner' })
+  vim.api.nvim_create_user_command('PairAsk', function(args)
+    ask(args.args)
+  end, { nargs = '+', desc = 'Ask the codefish pair' })
+  vim.api.nvim_create_user_command('PairPulse', function(args)
+    pair_pulse(args.args ~= '' and args.args or nil)
+  end, { nargs = '*', desc = 'Inject a codefish pulse' })
+  vim.api.nvim_create_user_command('PairToggle', panel_toggle, { desc = 'Toggle the codefish panel' })
+  vim.api.nvim_create_user_command('PairStop', stop_pair, { desc = 'Stop the codefish pair' })
+
+  if M.config.keys then
+    vim.keymap.set('n', M.config.keymaps.toggle, panel_toggle, { desc = 'Toggle codefish panel' })
+    vim.keymap.set('n', M.config.keymaps.ask, function()
+      composer()
+    end, { desc = 'Ask codefish' })
+    vim.keymap.set('v', M.config.keymaps.ask, function()
+      local selection = capture_selection()
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'n', false)
+      vim.schedule(function()
+        composer(selection)
+      end)
+    end, { desc = 'Ask codefish about selection' })
+  end
+
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    group = vim.api.nvim_create_augroup('codefish', { clear = true }),
+    callback = stop_pair,
+  })
+end
+
+-- Test hooks (not part of the public API).
+M._test = {
+  start_socket = start_socket,
+  stop_socket = stop_socket,
+  socket_path = socket_path,
+  session_dir = session_dir,
+  ensure_buf = ensure_buf,
+  append = append,
+  is_visible = is_visible,
+}
+
+return M

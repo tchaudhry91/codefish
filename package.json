@@ -1,0 +1,20 @@
+{
+  "name": "codefish",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "codefish: a Stockfish-style implementation partner for Neovim, driven by pi's RPC mode",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "typescript": "^5.8.3"
+  }
+}
