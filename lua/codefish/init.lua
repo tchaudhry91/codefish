@@ -69,6 +69,13 @@ local state = {
   status_active = false,
   -- 'idle' | 'thinking' | 'working' | 'done' | 'error', for the statusline
   activity = 'idle',
+  -- the transient hint float, if open
+  flash_win = nil,
+  flash_buf = nil,
+  flash_ns = nil,
+  -- the buffer whose <Esc> we overrode, and the previous local mapping
+  flash_target_buf = nil,
+  flash_prev_esc = nil,
 }
 
 -- ---------------------------------------------------------------------------
@@ -136,6 +143,7 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, 'CodefishHandoff', { link = 'Constant', default = true })
   vim.api.nvim_set_hl(0, 'CodefishHandoffHeader', { link = 'Title', default = true })
   vim.api.nvim_set_hl(0, 'CodefishError', { link = 'ErrorMsg', default = true })
+  vim.api.nvim_set_hl(0, 'CodefishFlash', { link = 'NormalFloat', default = true })
 end
 
 local function apply_window_opts(win)
@@ -456,6 +464,147 @@ local function editor_state()
   }
 end
 
+-- ---------------------------------------------------------------------------
+-- transient hint float (editor_flash): near the cursor, read-only, never
+-- focusable. Dismissed with <Esc> (or editor_flash_close / editing elsewhere
+-- still leaves it; it only goes away when dismissed or replaced).
+-- ---------------------------------------------------------------------------
+
+local flash_autocmds = nil
+
+local function flash_close()
+  for _, w in ipairs { state.flash_win } do
+    if w and vim.api.nvim_win_is_valid(w) then
+      pcall(vim.api.nvim_win_close, w, true)
+    end
+  end
+  state.flash_win = nil
+  state.flash_buf = nil
+  -- Restore the <Esc> mapping we borrowed from the editing buffer.
+  if state.flash_target_buf and vim.api.nvim_buf_is_valid(state.flash_target_buf) then
+    if state.flash_prev_esc then
+      pcall(vim.keymap.set, 'n', '<Esc>', state.flash_prev_esc, { buffer = state.flash_target_buf, silent = true })
+    else
+      pcall(vim.keymap.del, 'n', '<Esc>', { buffer = state.flash_target_buf })
+    end
+  end
+  state.flash_target_buf = nil
+  state.flash_prev_esc = nil
+  if flash_autocmds then
+    pcall(vim.api.nvim_del_augroup_by_id, flash_autocmds)
+    flash_autocmds = nil
+  end
+end
+
+--- Open (or replace) the hint float near the cursor of the editing window.
+--- `text` is markdown-ish plain text; `title` is an optional short heading.
+local function flash_open(text, title)
+  text = tostring(text or '')
+  if text == '' then
+    flash_close()
+    return
+  end
+  local target = pick_target_win()
+  if not target then
+    return
+  end
+  flash_close()
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].filetype = 'codefish-flash'
+  state.flash_buf = buf
+
+  local lines = vim.split(text, '\n', { plain = true })
+  local max_w = math.min(72, vim.o.columns - 6)
+  local max_h = 12
+  local width = 0
+  for _, l in ipairs(lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(l))
+  end
+  width = math.max(20, math.min(max_w, width + 2))
+  local height = math.max(1, math.min(max_h, #lines))
+
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  local cursor = vim.api.nvim_win_get_cursor(target)
+  local row = cursor[1] - 1 -- 1-based line -> 0-based row
+  local col = cursor[2]
+  -- above the cursor line; clamp so the float stays on screen
+  local anchor_row = math.max(0, row - height - 1)
+  local anchor_col = math.max(0, math.min(col, vim.o.columns - width - 2))
+
+  local ok, win = pcall(vim.api.nvim_open_win, buf, false, {
+    relative = 'win',
+    win = target,
+    row = anchor_row,
+    col = anchor_col,
+    width = width,
+    height = height,
+    style = 'minimal',
+    border = 'rounded',
+    title = title and (' ' .. title .. ' ') or ' hint ',
+    title_pos = 'left',
+    focusable = false,
+    zindex = 60,
+    noautocmd = false,
+  })
+  if not ok or not win then
+    state.flash_buf = nil
+    return
+  end
+  state.flash_win = win
+  append ''
+  append('· hint: ' .. text, 'CodefishSystem')
+
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = 'no'
+  vim.wo[win].foldcolumn = '0'
+  vim.wo[win].cursorline = false
+  vim.wo[win].list = false
+  vim.wo[win].winhl = 'Normal:CodefishFlash'
+
+  -- The float is not focusable, so <Esc> must live on the editing buffer.
+  -- Borrow its normal-mode <Esc> and put the old mapping back on close.
+  local target_buf = vim.api.nvim_win_get_buf(target)
+  local prev = vim.fn.maparg('<Esc>', 'n', false, true)
+  state.flash_target_buf = target_buf
+  state.flash_prev_esc = (type(prev) == 'table' and prev.buffer == 1) and (prev.rhs or prev.callback) or nil
+  vim.keymap.set('n', '<Esc>', function()
+    flash_close()
+  end, { buffer = target_buf, nowait = true, silent = true, desc = 'Dismiss codefish hint' })
+
+  -- If the window the float is attached to goes away, drop the float too.
+  flash_autocmds = vim.api.nvim_create_augroup('codefish-flash', { clear = true })
+  vim.api.nvim_create_autocmd('WinClosed', {
+    group = flash_autocmds,
+    callback = function(ev)
+      if tonumber(ev.match) == target then
+        flash_close()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd('BufWipeout', {
+    group = flash_autocmds,
+    callback = function()
+      if state.flash_win and vim.api.nvim_win_is_valid(state.flash_win) then
+        local b = vim.api.nvim_win_get_buf(state.flash_win)
+        if not vim.api.nvim_buf_is_valid(b) then
+          flash_close()
+        end
+      end
+    end,
+  })
+end
+
 local function handle_request(client, msg)
   local method = msg.method
   local params = msg.params or {}
@@ -533,6 +682,12 @@ local function handle_request(client, msg)
         vim.api.nvim_win_set_cursor(target, { line, col })
         respond { ok = true, window = target }
       end
+    elseif method == 'editor_flash' then
+      flash_open(params.text, params.title)
+      respond { ok = true }
+    elseif method == 'editor_flash_close' then
+      flash_close()
+      respond { ok = true }
     else
       respond { error = 'unknown method: ' .. tostring(method) }
     end
@@ -1179,6 +1334,8 @@ M._test = {
   is_editing_win = is_editing_win,
   pick_target_win = pick_target_win,
   editor_state = editor_state,
+  flash_open = flash_open,
+  flash_close = flash_close,
   editor_open = function(params)
     local target = pick_target_win(params.window or params.path)
     if not target then

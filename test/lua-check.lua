@@ -217,5 +217,54 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
 end
 assert(win_bufs[edit1] ~= c._test.state.buf, 'panel is not in the editing window')
 
+-- 10. flash float: opens near the cursor, does not take focus, read-only, Esc closes
+vim.fn.writefile({ 'a', 'b', 'c', 'd', 'e' }, '/tmp/codefish-flash-test.lua')
+vim.cmd('edit! /tmp/codefish-flash-test.lua')
+vim.cmd('split')
+local ftarget = vim.api.nvim_get_current_win()
+vim.cmd('split')
+local fcur = vim.api.nvim_get_current_win()
+vim.api.nvim_set_current_win(ftarget)
+vim.api.nvim_win_set_cursor(ftarget, { 3, 0 })
+c._test.flash_open('fn signature: foo(bar: usize)\nreturns void', 'hint')
+assert(c._test.state.flash_win and vim.api.nvim_win_is_valid(c._test.state.flash_win), 'flash window opened')
+local fwin = c._test.state.flash_win
+local fcfg = vim.api.nvim_win_get_config(fwin)
+assert(fcfg.focusable == false, 'flash is not focusable')
+assert(vim.api.nvim_get_current_win() ~= fwin, 'flash does not take focus')
+assert(vim.bo[vim.api.nvim_win_get_buf(fwin)].modifiable == false, 'flash buffer is read-only')
+local flines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(fwin), 0, -1, false)
+assert(flines[1]:match 'signature', 'flash shows the text')
+-- the float sits above the cursor line (row < 2)
+assert(fcfg.row < 2, 'flash is anchored above the cursor line: ' .. tostring(fcfg.row))
+-- the panel logged the hint
+local plines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+local logged = false
+for _, l in ipairs(plines) do if l:match '· hint' then logged = true end end
+assert(logged, 'flash is logged in the panel')
+-- dismiss via the buffer-local <Esc> map (simulate by invoking it)
+local fbuf = vim.api.nvim_win_get_buf(ftarget)
+local esc = vim.fn.maparg('<Esc>', 'n', false, true)
+-- the Esc map is installed on the editing buffer (the float is not focusable)
+assert(type(esc) == 'table' and esc.buffer == 1, 'Esc is mapped on the editing buffer: ' .. vim.inspect(esc))
+c._test.flash_close()
+assert(not (c._test.state.flash_win and vim.api.nvim_win_is_valid(c._test.state.flash_win)), 'flash closes')
+
+-- 11. editor_flash socket method opens the float
+local result3
+local client3 = vim.uv.new_pipe(false)
+client3:connect(path, function()
+  client3:write(vim.json.encode({ id = 3, method = 'editor_flash', params = { text = 'from socket', title = 't' } }) .. '\n')
+end)
+client3:read_start(function(_, chunk)
+  if chunk then result3 = vim.json.decode(chunk) end
+end)
+vim.wait(3000, function() return result3 ~= nil end)
+assert(result3 and result3.result and result3.result.ok, 'editor_flash socket method works')
+assert(c._test.state.flash_win and vim.api.nvim_win_is_valid(c._test.state.flash_win), 'socket flash opened a float')
+local fbuf3 = vim.api.nvim_win_get_buf(c._test.state.flash_win)
+assert(vim.api.nvim_buf_get_lines(fbuf3, 0, 1, false)[1] == 'from socket', 'socket flash text')
+c._test.flash_close()
+
 c._test.stop_socket()
 print('lua-check: PASS')

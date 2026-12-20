@@ -65,6 +65,13 @@ How you work:
 - Navigation (editor_open / editor_goto) takes an optional window hint. Pick
   the window the user is talking about: the one already showing that file when
   there is one, otherwise the current editing window. Never aim at the panel.
+- Quick hints go in a float at the cursor: use editor_flash when the answer is
+  a short snippet, a signature, a one-line fact, or a tiny fix that is only
+  useful while the user is on this line (the equivalent of pressing K). The
+  float is read-only and sits one line above the cursor; the user dismisses it
+  with Esc. Do not repeat the flashed text in your reply — the reply may be
+  empty, or one sentence. Long explanations, choices, and anything worth
+  keeping go in the normal reply, not the float. At most one flash per answer.
 - Prefer a concrete edit over a long explanation. When the user asks for a
   local, well-understood change, go ahead and apply it. For anything structural,
   ask first.
@@ -384,6 +391,40 @@ export default function codefish(pi: ExtensionAPI): void {
         const result = editor
           ? await editor.call("editor_goto", { line: params.line, col: params.col, window: params.window })
           : undefined;
+        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }], details: {} };
+      },
+    });
+
+    pi.registerTool({
+      name: "editor_flash",
+      label: "editor flash",
+      description:
+        "Show a short hint in a read-only float near the cursor (one line above, never takes focus). " +
+        "Use for snippets, signatures, one-line facts, tiny fixes — the answer the user wants without " +
+        "looking away from the line. Text is shown verbatim; the user dismisses it with Esc. " +
+        "Do not repeat the same text in your reply.",
+      promptSnippet: "Show a short hint next to the user's cursor.",
+      parameters: Type.Object({
+        text: Type.String({ description: "The hint text. Keep it short — a few lines." }),
+        title: Type.Optional(Type.String({ description: "Optional short title for the float border." })),
+      }),
+      async execute(_id, params) {
+        if (!editor) {
+          return { content: [{ type: "text" as const, text: '{"ok":false,"error":"no editor socket"}' }], details: {} };
+        }
+        const result = await editor.call("editor_flash", { text: params.text, title: params.title });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }], details: {} };
+      },
+    });
+
+    pi.registerTool({
+      name: "editor_flash_close",
+      label: "editor flash close",
+      description: "Dismiss the hint float if it is open.",
+      promptSnippet: "Dismiss the hint float.",
+      parameters: Type.Object({}),
+      async execute() {
+        const result = editor ? await editor.call("editor_flash_close") : undefined;
         return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }], details: {} };
       },
     });
