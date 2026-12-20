@@ -37,6 +37,9 @@ local defaults = {
   -- Optional model/thinking overrides, appended to pi's argv when set.
   model = nil,
   thinking = nil,
+  -- Expose M.status() for a statusline. Users wire it into mini.statusline,
+  -- lualine, etc. Turn off to skip redraws.
+  statusline = true,
 }
 
 M.config = vim.deepcopy(defaults)
@@ -64,6 +67,8 @@ local state = {
   last_edit_win = nil,
   -- whether the transient 'working' line is shown (it is always the last line)
   status_active = false,
+  -- 'idle' | 'thinking' | 'working' | 'done' | 'error', for the statusline
+  activity = 'idle',
 }
 
 -- ---------------------------------------------------------------------------
@@ -637,16 +642,100 @@ local function set_status_line(text)
   end
 end
 
+local spinner_frames = { '◐', '◓', '◑', '◒' }
+local spinner_idx = 1
+local spinner_timer = nil
+local done_timer = nil
+
+local function stop_spinner()
+  if spinner_timer then
+    pcall(function()
+      spinner_timer:stop()
+      spinner_timer:close()
+    end)
+    spinner_timer = nil
+  end
+end
+
+local function redraw_status()
+  if M.config.statusline then
+    vim.cmd.redrawstatus()
+  end
+end
+
+local function start_spinner()
+  if spinner_timer then
+    return
+  end
+  spinner_timer = vim.uv.new_timer()
+  spinner_timer:start(
+    0,
+    120,
+    vim.schedule_wrap(function()
+      spinner_idx = (spinner_idx % #spinner_frames) + 1
+      redraw_status()
+    end)
+  )
+end
+
+--- Update the activity flag shown in the statusline and redraw.
+local function set_activity(activity)
+  if done_timer then
+    pcall(function()
+      done_timer:stop()
+      done_timer:close()
+    end)
+    done_timer = nil
+  end
+  state.activity = activity
+  if activity == 'thinking' or activity == 'working' then
+    start_spinner()
+  else
+    stop_spinner()
+  end
+  if activity == 'done' then
+    -- fade back to idle after a few seconds so a stale ✓ doesn't linger
+    done_timer = vim.uv.new_timer()
+    done_timer:start(
+      4000,
+      0,
+      vim.schedule_wrap(function()
+        if state.activity == 'done' then
+          state.activity = 'idle'
+          redraw_status()
+        end
+      end)
+    )
+  end
+  redraw_status()
+end
+
+--- A short label for the statusline: what the pair is doing right now.
+function M.status()
+  local a = state.activity
+  if a == 'thinking' or a == 'working' then
+    return ('pair %s%s'):format(spinner_frames[spinner_idx], a == 'working' and ' working' or '')
+  elseif a == 'done' then
+    return 'pair ✓'
+  elseif a == 'error' then
+    return 'pair !'
+  end
+  return 'pair ·'
+end
+
 local function on_event(event)
   local t = event.type
   if t == 'agent_start' then
     set_status_line '⋯ thinking'
+    set_activity 'thinking'
   elseif t == 'agent_settled' then
     set_status_line(nil)
+    set_activity 'done'
   elseif t == 'tool_execution_start' then
     -- Hidden from the conversation, but the user should still know the pair is
     -- busy rather than stuck.
     set_status_line '⋯ working'
+    set_activity 'working'
   elseif t == 'message_end' then
     set_status_line(nil)
   end
@@ -683,6 +772,7 @@ local function on_event(event)
       end
       if msg.stopReason == 'error' then
         append('! ' .. tostring(msg.errorMessage or 'request failed'), 'CodefishError')
+        set_activity 'error'
       end
       append ''
       scroll_to_end(true)
@@ -891,7 +981,6 @@ local function ask(text, selection)
   if selection and #selection > 0 then
     message = table.concat({ text, '', '<selection>', selection, '</selection>' }, '\n')
   end
-  show_panel()
   request({ type = 'prompt', message = message }, nil)
 end
 
@@ -1028,7 +1117,6 @@ local function pair_refresh()
 end
 
 local function pair_pulse(topic)
-  show_panel()
   if not ensure_running() then
     return
   end
@@ -1111,6 +1199,8 @@ M._test = {
   is_visible = is_visible,
   handle_line = handle_line,
   on_event = on_event,
+  set_activity = set_activity,
+  status = M.status,
   ns = ns,
   state = state,
 }

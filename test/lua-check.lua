@@ -124,6 +124,17 @@ assert(body:match('\nPI_MODEL=') == nil, 'child process does not see PI_MODEL')
 assert(body:match('\nPI_BIFROST_KEY=keepme') ~= nil, 'child process sees PI_BIFROST_KEY')
 vim.fn.delete(out)
 
+-- 9. statusline activity: idle -> thinking (spinner) -> done -> idle
+c._test.set_activity('idle')
+assert(c._test.status():match 'pair ·', 'idle status')
+c._test.set_activity('thinking')
+assert(c._test.status():match 'pair [◐◓◑◒]', 'thinking status has spinner: ' .. c._test.status())
+c._test.set_activity('done')
+assert(c._test.status():match 'pair ✓', 'done status')
+c._test.set_activity('error')
+assert(c._test.status():match 'pair !', 'error status')
+c._test.set_activity('idle')
+
 -- 6. editor socket round-trip, non-blocking so the uv server can answer.
 local path = c._test.socket_path()
 c._test.start_socket()
